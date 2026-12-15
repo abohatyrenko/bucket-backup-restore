@@ -96,6 +96,13 @@ sh_in '
   tar -C /tmp/old -czf /tmp/assets-2022-04-21.tar.gz assets
   rclone copyto /tmp/assets-2022-04-21.tar.gz src:backups/bucket/assets-2022-04-21.tar.gz'
 
+log "a failed deletion of an expired backup must not fail the backup"
+out="$(base "${SRC_REMOTE[@]}" "${AWS_KEYS[@]}" "${BACKUP_ENV[@]}" -e BACKUP_KEEP_DAYS=7 --entrypoint bash "$IMAGE" -c '
+  rclone() { [[ " $* " != *" deletefile "* ]] && command rclone "$@"; }
+  export -f rclone
+  bucket_backup_restore.sh backup' 2>&1)" || fail "backup failed because of retention: $out"
+grep -q '1 expired backup(s) could not be deleted' <<<"$out" || fail "failed deletion was not reported: $out"
+
 log "backup (encrypted, retention 7 days)"
 run -e AGE_RECIPIENTS="$AGE_PUB" -e BACKUP_KEEP_DAYS=7 "$IMAGE" backup
 
@@ -105,7 +112,7 @@ echo "$listing"
 grep -q 'assets-20200101T000000Z' <<<"$listing" && fail "expired backup was not pruned"
 grep -q 'README.txt' <<<"$listing" && fail "list shows a file that is not a backup"
 grep -qE '^assets-[0-9]{8}T[0-9]{6}Z\.tar\.gz\.age$' <<<"$listing" || fail "encrypted backup not found"
-rcl lsf src:backups/bucket/assets | grep -qx README.txt || fail "retention deleted a file that is not a backup"
+grep -qx README.txt <<<"$(rcl lsf src:backups/bucket/assets)" || fail "retention deleted a file that is not a backup"
 
 log "restore without RESTORE_TARGET / RESTORE_CONFIRM must be refused"
 if run "${DECRYPT[@]}" "$IMAGE" restore; then
@@ -136,7 +143,7 @@ same src:source src:target || fail "restored bucket differs from the source"
 log "restore keeps unrelated files by default, RESTORE_DELETE=true removes them"
 sh_in "echo extra | rclone rcat src:target/extra.txt"
 run "${RESTORE_ENV[@]}" "${DECRYPT[@]}" "$IMAGE" restore
-rcl lsf src:target | grep -qx extra.txt || fail "restore deleted a file without RESTORE_DELETE"
+grep -qx extra.txt <<<"$(rcl lsf src:target)" || fail "restore deleted a file without RESTORE_DELETE"
 run "${RESTORE_ENV[@]}" "${DECRYPT[@]}" -e RESTORE_DELETE=true "$IMAGE" restore
 same src:source src:target || fail "RESTORE_DELETE=true did not make the target identical to the source"
 
@@ -196,7 +203,7 @@ after="$(run "$IMAGE" list | wc -l)"
 ((after == before + 1)) || fail "backup with file-based credentials did not upload ($before -> $after backups)"
 
 log "backup without any AWS credentials must fail"
-if base "${SRC_REMOTE[@]}" "${BACKUP_ENV[@]}" -e S3_ENDPOINT="$S3_URL" -e AWS_EC2_METADATA_DISABLED=true "$IMAGE" backup; then
+if base "${SRC_REMOTE[@]}" "${BACKUP_ENV[@]}" -e S3_ENDPOINT="$S3_URL" "$IMAGE" backup; then
   fail "backup succeeded without AWS credentials"
 fi
 

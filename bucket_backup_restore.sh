@@ -77,6 +77,9 @@ export RCLONE_CONFIG_S3URL_NO_CHECK_BUCKET=true
 if [[ -n "$S3_ENDPOINT" ]]; then
   export RCLONE_CONFIG_S3URL_PROVIDER="${S3_PROVIDER:-Other}"
   export RCLONE_CONFIG_S3URL_ENDPOINT="$S3_ENDPOINT"
+  # Outside AWS there is no instance profile. Without credentials the AWS SDK would retry
+  # the EC2 metadata endpoint for minutes before failing.
+  export AWS_EC2_METADATA_DISABLED="${AWS_EC2_METADATA_DISABLED:-true}"
 else
   export RCLONE_CONFIG_S3URL_PROVIDER="${S3_PROVIDER:-AWS}"
 fi
@@ -239,20 +242,31 @@ do_backup() {
 
 # Deletes backups older than BACKUP_KEEP_DAYS, judging by the timestamp in their name.
 # The newest backup is always kept.
+# The new backup is already uploaded when this runs, so a failure here is reported but does
+# not fail the backup: a failed job would be retried and copy the whole bucket once more.
 prune_backups() {
-  local dest_dir="$1" cutoff listing name
+  local dest_dir="$1" cutoff listing name not_deleted=0
   cutoff="$(date -u -d "-${BACKUP_KEEP_DAYS} days" +%Y%m%dT%H%M%SZ)"
   info "removing backups older than ${BACKUP_KEEP_DAYS} day(s) (before ${cutoff})"
 
-  listing="$(list_backups "$dest_dir" "$BACKUP_NAME" | sed '$d')"
+  if ! listing="$(list_backups "$dest_dir" "$BACKUP_NAME" | sed '$d')"; then
+    report_prune_failure "expired backups were not removed"
+    return 0
+  fi
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
     local ts="${name#"${BACKUP_NAME}"-}"
     if [[ "${ts%%.*}" < "$cutoff" ]]; then
       info "deleting expired backup ${name}"
-      rcl deletefile "${dest_dir}/${name}"
+      rcl deletefile "${dest_dir}/${name}" || not_deleted=$((not_deleted + 1))
     fi
   done <<<"$listing"
+  if ((not_deleted > 0)); then report_prune_failure "${not_deleted} expired backup(s) could not be deleted"; fi
+}
+
+report_prune_failure() {
+  warn "$1"
+  [[ "$NOTIFY_ON" == "never" ]] || notify_slack ":warning: backup ${SUMMARY} succeeded, but $1; check the job logs"
 }
 
 do_restore() {

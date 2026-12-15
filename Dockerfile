@@ -2,8 +2,10 @@ FROM alpine:3.24
 
 # rclone comes from Alpine: its package is rebuilt when Go gets security fixes, which the
 # official rclone image is not between rclone releases (vulnerability scanners flag those).
-# hadolint ignore=DL3018
-RUN apk add --no-cache \
+# apk upgrade: security fixes reach the Alpine repository days before a rebuilt base image.
+# hadolint ignore=DL3017,DL3018
+RUN apk upgrade --no-cache \
+ && apk add --no-cache \
       age \
       bash \
       ca-certificates \

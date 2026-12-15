@@ -72,7 +72,7 @@ The script also runs outside Docker; it needs `bash`, `rclone`, GNU `tar`, `pigz
 | `S3_ENDPOINT` | AWS | For `s3://` paths outside AWS, e.g. `https://fra1.digitaloceanspaces.com` |
 | `S3_PROVIDER` | `AWS`, or `Other` with `S3_ENDPOINT` | rclone [S3 provider](https://rclone.org/s3/#s3-provider) for `s3://` paths |
 | `AWS_REGION` | | Region for `s3://` paths |
-| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | | Credentials for `s3://` paths, optional: any [AWS credential source](https://docs.aws.amazon.com/sdkref/latest/guide/standardized-credentials.html) works (IRSA, shared credentials file, ...) |
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | | Credentials for `s3://` paths, optional: any [AWS credential source](https://docs.aws.amazon.com/sdkref/latest/guide/standardized-credentials.html) works (IRSA, shared credentials file, ...). With `S3_ENDPOINT` the EC2 instance profile is off (`AWS_EC2_METADATA_DISABLED=true`) unless set otherwise |
 | `RCLONE_CONFIG` | `/config/rclone/rclone.conf` | rclone config file. Optional when remotes come from `RCLONE_CONFIG_<REMOTE>_*` variables |
 | `RCLONE_<FLAG>` | | Any [rclone flag](https://rclone.org/flags/), e.g. `RCLONE_TRANSFERS=16`, `RCLONE_BWLIMIT=10M`, `RCLONE_TPSLIMIT=20`, `RCLONE_EXCLUDE=cache/**` |
 
@@ -84,7 +84,7 @@ destination are with different providers or accounts, define an rclone remote fo
 
 | Variable | Default | Description |
 |---|---|---|
-| `BACKUP_KEEP_DAYS` | `0` (keep all) | Delete backups older than N days after a successful backup. The newest backup is never deleted |
+| `BACKUP_KEEP_DAYS` | `0` (keep all) | Delete backups older than N days after a successful backup. The newest backup is never deleted. A failed deletion is reported to the log and Slack, the backup still counts as successful |
 | `BACKUP_ALLOW_EMPTY` | `false` | Allow backups of a source without files (usually means a wrong `SOURCE` or credentials) |
 | `AGE_RECIPIENTS` | | age public key(s), comma or space separated. When set, backups are encrypted |
 
@@ -181,19 +181,7 @@ test/e2e.sh   # see "What is tested" above
 
 rclone is installed from Alpine packages, so the rclone version follows the Alpine release in the `Dockerfile`.
 
-### Release
-
-The chart and the image share one version: `X.Y.Z` means chart `X.Y.Z` with image `X.Y.Z`.
-
-1. Run `scripts/release.sh X.Y.Z` (sets the version in `helm/Chart.yaml`) and describe the release in
-   `artifacthub.io/changes` there.
-2. Merge the PR.
-3. Push the tag `vX.Y.Z` on the merge commit. CI checks that the tag matches the chart version, scans the image,
-   publishes it to Docker Hub and then publishes the chart to `oci://ghcr.io/abohatyrenko/charts`.
-4. Create the GitHub Release for the tag.
-
-Release candidates (`vX.Y.Z-rc.N`) are published without the `latest` and `X.Y` tags; pre-release chart
-versions are only installed with `--devel` or an explicit `--version`.
+Releases: see [`scripts/release.sh`](scripts/release.sh).
 
 ## License
 

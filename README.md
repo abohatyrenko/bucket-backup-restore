@@ -14,20 +14,22 @@ restore:  DESTINATION/<BACKUP_NAME>/<archive> --(age, tar)--> local disk --(rclo
 
 Features:
 
-- every archive is checked against the number of downloaded files, rclone verifies the checksum of the upload
-  and the uploaded object size is compared with the local file
-- every restore is verified with `rclone check` against the extracted archive
-- optional client-side encryption with [age](https://age-encryption.org)
-- retention (`BACKUP_KEEP_DAYS`)
-- restore guard: a restore only runs when `RESTORE_CONFIRM` equals the restore target;
-  files that are not in the backup are only deleted from the target with `RESTORE_DELETE=true`
-- an empty source bucket fails the backup instead of silently producing empty archives
-- access to the destination is checked before the source is downloaded
+- verified: the file count of every archive is checked, uploads and restores are compared by checksum
+- optional client-side encryption with [age](https://age-encryption.org), retention
+- hard to misuse: a restore needs an explicit confirmation, an empty source bucket fails the backup
 - Slack notifications and heartbeat pings (healthchecks.io, Better Stack, Cronitor, ...)
-- `s3://bucket/path` paths with AWS credentials from env vars or the default credential chain (IRSA, EKS Pod Identity, instance profile, ...)
+- AWS credentials from env vars or the default credential chain (IRSA, EKS Pod Identity, instance profile, ...)
 - non-root, read-only root filesystem friendly image for `linux/amd64` and `linux/arm64`
 
 ## Usage
+
+On Kubernetes, with the [Helm chart](helm/README.md) (example values and restore are described there):
+
+```sh
+helm upgrade --install spaces-backup oci://ghcr.io/abohatyrenko/charts/bucket-backup-restore -f values.yaml
+```
+
+With Docker:
 
 ```sh
 docker run --rm \
@@ -54,7 +56,7 @@ Commands:
 
 | Command | Description |
 |---|---|
-| `backup` | Archive `SOURCE` and upload it to `DESTINATION/<BACKUP_NAME>/<BACKUP_NAME>-<YYYYmmddTHHMMSSZ>.tar.gz[.age]` |
+| `backup` | Archive `SOURCE` and upload it to `DESTINATION` |
 | `restore [file]` | Restore the latest backup (or the given file name, or a full `remote:path` / `s3://` path) into `RESTORE_TARGET` |
 | `list [name]` | List backups of `BACKUP_NAME` (or the given name), oldest first |
 
@@ -72,7 +74,7 @@ The script also runs outside Docker; it needs `bash`, `rclone`, GNU `tar`, `pigz
 | `S3_ENDPOINT` | AWS | For `s3://` paths outside AWS, e.g. `https://fra1.digitaloceanspaces.com` |
 | `S3_PROVIDER` | `AWS`, or `Other` with `S3_ENDPOINT` | rclone [S3 provider](https://rclone.org/s3/#s3-provider) for `s3://` paths |
 | `AWS_REGION` | | Region for `s3://` paths |
-| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | | Credentials for `s3://` paths, optional: any [AWS credential source](https://docs.aws.amazon.com/sdkref/latest/guide/standardized-credentials.html) works (IRSA, shared credentials file, ...). With `S3_ENDPOINT` the EC2 instance profile is off (`AWS_EC2_METADATA_DISABLED=true`) unless set otherwise |
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | | Credentials for `s3://` paths, optional (see below) |
 | `RCLONE_CONFIG` | `/config/rclone/rclone.conf` | rclone config file. Optional when remotes come from `RCLONE_CONFIG_<REMOTE>_*` variables |
 | `RCLONE_<FLAG>` | | Any [rclone flag](https://rclone.org/flags/), e.g. `RCLONE_TRANSFERS=16`, `RCLONE_BWLIMIT=10M`, `RCLONE_TPSLIMIT=20`, `RCLONE_EXCLUDE=cache/**` |
 
@@ -80,13 +82,20 @@ All paths are [rclone paths](https://rclone.org/docs/#syntax-of-remote-paths) (`
 `s3://bucket/path`. All `s3://` paths share one set of AWS credentials and `S3_ENDPOINT`; when source and
 destination are with different providers or accounts, define an rclone remote for at least one of them.
 
+Without `AWS_ACCESS_KEY_ID`, any other [AWS credential source](https://docs.aws.amazon.com/sdkref/latest/guide/standardized-credentials.html)
+works (IRSA, shared credentials file, ...). With `S3_ENDPOINT` the EC2 instance profile is off
+(`AWS_EC2_METADATA_DISABLED=true`) unless set otherwise.
+
 **Backup**
 
 | Variable | Default | Description |
 |---|---|---|
-| `BACKUP_KEEP_DAYS` | `0` (keep all) | Delete backups older than N days after a successful backup. The newest backup is never deleted. A failed deletion is reported to the log and Slack, the backup still counts as successful |
+| `BACKUP_KEEP_DAYS` | `0` (keep all) | Delete backups older than N days after a successful backup |
 | `BACKUP_ALLOW_EMPTY` | `false` | Allow backups of a source without files (usually means a wrong `SOURCE` or credentials) |
 | `AGE_RECIPIENTS` | | age public key(s), comma or space separated. When set, backups are encrypted |
+
+Retention never deletes the newest backup. A failed deletion is reported to the log and Slack, the backup still
+counts as successful.
 
 **Restore**
 
@@ -145,29 +154,14 @@ Archives contain the files and their modification times. Object metadata is not 
 - Archives are full copies. For very large buckets (hundreds of GB and more), consider provider-side replication with
   versioning, or `rclone sync --backup-dir` for incremental copies, instead of daily full archives.
 
-## Helm chart
-
-See the [chart README](helm/README.md).
-
 ## What is tested
 
-Every CI run executes [`test/e2e.sh`](test/e2e.sh) against an S3-compatible server
-([SeaweedFS](https://github.com/seaweedfs/seaweedfs)) in Docker:
+CI runs [`test/e2e.sh`](test/e2e.sh) on amd64 and arm64 against an S3-compatible server
+([SeaweedFS](https://github.com/seaweedfs/seaweedfs)): backups, restores compared with the source, retention,
+notifications, failure cases, and restoring a backup made by the previous release.
 
-- encrypted and plain backup/restore of nested, empty, unicode and space-containing file names, verified with `rclone check`
-- retention, restore of the latest or a specific backup, repeated restores, `RESTORE_DELETE`
-- restore of an archive by full path
-- restore guard, missing decryption key, empty source and bad source credentials fail the job
-- remotes from a mounted `rclone.conf` and from `RCLONE_CONFIG_*` variables, `s3://` as source, destination and restore target
-- a first backup into a directory that does not exist yet (local filesystem), files that are not backups are
-  neither listed nor deleted by retention, wrong storage credentials are reported as such
-- AWS credentials from a shared credentials file instead of environment variables; no credentials fail the job
-
-The Helm chart is linted, its values are validated against `values.schema.json`, the rendered manifests are
-validated with kubeconform, and it was tested manually in a kind cluster.
-
-The image is scanned with [Trivy](https://trivy.dev) before it is published: CI fails on critical or high
-vulnerabilities that have a fix. The published `latest` image is rescanned every week.
+The image is scanned with [Trivy](https://trivy.dev) before it is published. The published image is rescanned every
+week, and a patch version is released automatically when a rebuild fixes critical or high vulnerabilities.
 
 Not tested yet (should work, feedback welcome): DigitalOcean Spaces, AWS S3, Cloudflare R2 and other hosted
 storage, IRSA / EKS Pod Identity.

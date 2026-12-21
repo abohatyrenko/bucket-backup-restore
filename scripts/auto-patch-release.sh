@@ -1,67 +1,102 @@
 #!/usr/bin/env bash
 #
-# Run by the security-scan workflow when the published image has vulnerabilities, after the image
-# was rebuilt and scanned again. Opens a patch release PR when the rebuild fixes them, an issue
-# when it doesn't help yet.
+# Run by the security-scan workflow after it scanned the published image and a rebuilt one.
+# Releases a patch version when the rebuild fixes the vulnerabilities of the published image:
+# commits it to main, tags it and runs ci on the tag, which tests, scans and publishes.
+# When a person is needed (a rebuild doesn't help, main has unreleased changes, ci failed on the tag),
+# it opens or updates one issue and fails. The next run that needs nobody closes the issue.
 #
-# Environment: REBUILT_SCAN (success or failure), BRANCH, RUN_URL, GH_TOKEN.
+# Environment: PUBLISHED_REPORT and REBUILT_REPORT (files written by .github/actions/trivy-scan),
+# RUN_URL, GH_TOKEN, GITHUB_STEP_SUMMARY (optional).
 
 set -Eeuo pipefail
 
 cd "$(dirname "$0")/.."
 
 readonly CHART=helm/Chart.yaml
+readonly ISSUE_TITLE="Security scan needs attention"
 
-if [[ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]]; then
-  echo "a patch release PR from ${BRANCH} is open already"
-  exit 0
-fi
+summary() { printf '%s\n' "$1" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
 
-# shortcut: a scan that failed for another reason (registry down) also gets here, the PR links the run to check
-if [[ "$REBUILT_SCAN" != success ]]; then
-  title="Published image has vulnerabilities a rebuild doesn't fix yet"
-  if [[ -z "$(gh issue list --state open --search "in:title \"${title}\"" --json number --jq '.[].number')" ]]; then
-    gh issue create --title "$title" --body "Alpine hasn't shipped the fixes yet. The weekly scan retries; see ${RUN_URL}"
+open_issues() { gh issue list --state open --search "in:title \"${ISSUE_TITLE}\"" --json number --jq '.[].number'; }
+
+# Usage: needs_person <what to do>
+needs_person() {
+  local number body
+  summary "**Needs you:** $1"
+  body="$1"$'\n\n'"${report}"$'\n\n'"Scan: ${RUN_URL}"
+  number="$(open_issues | head -n 1)"
+  if [[ -n "$number" ]]; then
+    gh issue edit "$number" --body "$body"
+  else
+    gh issue create --title "$ISSUE_TITLE" --body "$body"
   fi
+  exit 1
+}
+
+close_issues() {
+  local number
+  for number in $(open_issues); do
+    gh issue close "$number" --comment "$1"
+  done
+}
+
+# Usage: list <file>; the vulnerabilities as a Markdown list
+list() { if [[ -s "$1" ]]; then sed 's/^/- /' "$1"; else echo "- none"; fi; }
+
+report="### Vulnerabilities in the published image (CRITICAL and HIGH with a fix)
+$(list "$PUBLISHED_REPORT")
+
+### Still there after a rebuild
+$(list "$REBUILT_REPORT")"
+summary "$report"
+summary ""
+
+# ci doesn't publish an image that fails the scan
+if [[ -s "$REBUILT_REPORT" ]]; then
+  needs_person "A rebuild doesn't fix everything, so nothing was released. The fixes exist upstream, but Alpine doesn't ship them yet. Usually waiting is enough: the scan retries every week and releases by itself. If it can't wait, check whether a newer Alpine release in the Dockerfile has the fixed package and release by hand (scripts/release.sh)."
+fi
+
+if [[ ! -s "$PUBLISHED_REPORT" ]]; then
+  summary "**Nothing to do:** the published image is up to date."
+  close_issues "The published image has no known fixable vulnerabilities: ${RUN_URL}"
   exit 0
 fi
 
-# A version that has no tag yet is unreleased work on main: the entry joins it
+# Only a rebuild of the released code is released without a person
 version="$(sed -n 's/^version: *//p' "$CHART")"
-keep=1
-if ! git ls-remote --exit-code --tags origin "refs/tags/v${version}" >/dev/null; then
-  next="$version"
-elif [[ "$version" == *-* ]]; then
-  next="${version%%-*}" # a released candidate: the final release gets the fixes
-else
-  IFS=. read -r major minor patch <<<"$version"
-  next="${major}.${minor}.$((patch + 1))"
-  keep=0
+if [[ "$version" == *-* ]] ||
+  ! git ls-remote --exit-code --tags origin "refs/tags/v${version}" >/dev/null ||
+  ! git fetch --quiet --depth=1 origin "refs/tags/v${version}:refs/tags/v${version}" ||
+  ! git diff --quiet "v${version}" HEAD -- Dockerfile bucket_backup_restore.sh helm; then
+  needs_person "A rebuild fixes the published image, but main has unreleased changes, so it wasn't released by itself. Release main by hand, see scripts/release.sh."
 fi
+
+IFS=. read -r major minor patch <<<"$version"
+next="${major}.${minor}.$((patch + 1))"
 scripts/release.sh "$next" >/dev/null
 
-# The new entry goes first; the released version's entries are dropped
-ENTRY=$'    - kind: security\n      description: Rebuilt with the latest Alpine package security fixes' KEEP="$keep" awk '
+# The released version's entries are replaced
+fixed="$(cut -d' ' -f1 "$PUBLISHED_REPORT" | sort -u | paste -sd, - | sed 's/,/, /g')"
+ENTRY=$'    - kind: security\n'"      description: \"Rebuilt with the latest Alpine packages, fixes ${fixed}\"" awk '
   /^  artifacthub\.io\/changes: \|/ { print; print ENVIRON["ENTRY"]; inside = 1; next }
-  inside && /^    / { if (ENVIRON["KEEP"] == 1) print; next }
+  inside && /^    / { next }
   { inside = 0; print }
 ' "$CHART" >"${CHART}.new"
 mv "${CHART}.new" "$CHART"
-scripts/check-version.sh
+scripts/check-version.sh "v${next}"
 
 git config user.name "github-actions[bot]"
 git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-git switch -c "$BRANCH"
-git commit -am "Release ${next}: rebuilt image"
-git push --force origin "$BRANCH"
+git commit -qam "Release ${next}: rebuilt image"
+git tag "v${next}"
+git push --atomic origin HEAD:refs/heads/main "refs/tags/v${next}"
 
-gh pr create --base main --head "$BRANCH" --title "Release ${next}: rebuilt image" --body "$(
-  cat <<EOF
-Opened by the security-scan workflow: ${RUN_URL}
-
-The published image has vulnerabilities (see the scan there), a rebuild from main has none.
-
-CI doesn't run on PRs opened with the workflow token: close and reopen this PR to run it.
-After merging, push the tag \`v${next}\` on the merge commit to publish.
-EOF
-)"
+# GitHub starts no workflow for a push with the workflow token, but lets it dispatch one
+ci_url="$(gh workflow run ci.yml --ref "v${next}")"
+echo "ci: ${ci_url}"
+if ! gh run watch "${ci_url##*/}" --exit-status --interval 15 >/dev/null; then
+  needs_person "v${next} is tagged, but ci didn't finish successfully: ${ci_url}. Re-run its failed jobs to publish."
+fi
+summary "**Released v${next}:** ${ci_url}"
+close_issues "Fixed in v${next}: ${ci_url}"

@@ -7,11 +7,6 @@ Backups of an S3-compatible bucket (DigitalOcean Spaces, AWS S3, Cloudflare R2, 
 [rclone remote](https://rclone.org/overview/)) into dated, optionally encrypted `tar.gz` archives in another
 bucket, and restore from them. Ships as a Docker image and a Helm chart that runs backups as a Kubernetes CronJob.
 
-```
-backup:   SOURCE --(rclone copy)--> local disk --(tar.gz, age)--> DESTINATION/<BACKUP_NAME>/<BACKUP_NAME>-<YYYYmmddTHHMMSSZ>.tar.gz[.age]
-restore:  DESTINATION/<BACKUP_NAME>/<archive> --(age, tar)--> local disk --(rclone copy|sync)--> RESTORE_TARGET
-```
-
 Features:
 
 - verified: the file count of every archive is checked, uploads and restores are compared by checksum
@@ -70,7 +65,7 @@ The script also runs outside Docker; it needs `bash`, `rclone`, GNU `tar`, `pigz
 |---|---|---|
 | `SOURCE` | (required) | Bucket to back up, e.g. `spaces:my-bucket` or `spaces:my-bucket/images` |
 | `DESTINATION` | (required) | Where archives are stored, e.g. `s3://my-backups/buckets` or `backup:my-backups/buckets` |
-| `BACKUP_NAME` | (required) | Name of the backup set: archives go to `DESTINATION/<BACKUP_NAME>/` |
+| `BACKUP_NAME` | (required) | Name of the backup set: archives are stored as `DESTINATION/<BACKUP_NAME>/<BACKUP_NAME>-<YYYYmmddTHHMMSSZ>.tar.gz[.age]` |
 | `S3_ENDPOINT` | AWS | For `s3://` paths outside AWS, e.g. `https://fra1.digitaloceanspaces.com` |
 | `S3_PROVIDER` | `AWS`, or `Other` with `S3_ENDPOINT` | rclone [S3 provider](https://rclone.org/s3/#s3-provider) for `s3://` paths |
 | `AWS_REGION` | | Region for `s3://` paths |

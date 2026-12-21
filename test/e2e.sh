@@ -5,12 +5,18 @@
 # server (SeaweedFS) in Docker. Builds the image unless SKIP_BUILD is set.
 #
 # Usage: test/e2e.sh [image-tag]
+#
+# Environment:
+#   SKIP_BUILD       set to reuse an already built image
+#   PUBLISHED_IMAGE  released image whose backups must stay restorable
+#   S3_IMAGE         S3-compatible server image
 
 set -Eeuo pipefail
 
 cd "$(dirname "$0")/.."
 
 IMAGE="${1:-bucket-backup-restore:e2e}"
+PUBLISHED_IMAGE="${PUBLISHED_IMAGE:-abohatyrenko/bucket-backup-restore:latest}"
 S3_IMAGE="${S3_IMAGE:-chrislusf/seaweedfs:4.53}"
 ID="bbr-e2e-$$"
 NET="$ID"
@@ -80,7 +86,7 @@ sh_in '
   d=/tmp/data
   mkdir -p "$d/css" "$d/img/2026/11" "$d/with space" "$d/unicode-файлы"
   echo "body {}" >"$d/css/site.css"
-  head -c 5000000 /dev/urandom >"$d/img/2026/11/photo.bin"
+  head -c 12000000 /dev/urandom >"$d/img/2026/11/photo.bin"
   : >"$d/empty.txt"
   echo hello >"$d/with space/file name.txt"
   echo привет >"$d/unicode-файлы/тест.txt"
@@ -159,6 +165,44 @@ same src:source src:target2/restored || fail "restore of ${file} differs from th
 log "restore of an archive by full path"
 run "${RESTORE_ENV[@]}" "$IMAGE" restore s3://backups/bucket/assets-2022-04-21.tar.gz
 [[ "$(rcl cat src:target/elsewhere.txt)" == elsewhere ]] || fail "archive given by full path was not restored"
+
+log "backup and restore in several parts, as rclone does with large archives"
+MULTIPART=(-e RCLONE_S3_UPLOAD_CUTOFF=5M -e RCLONE_S3_CHUNK_SIZE=5M -e RCLONE_MULTI_THREAD_CUTOFF=5M)
+run "${MULTIPART[@]}" -e BACKUP_NAME=multipart "$IMAGE" backup
+run "${MULTIPART[@]}" -e BACKUP_NAME=multipart -e RESTORE_TARGET=src:target-multipart \
+  -e RESTORE_CONFIRM=src:target-multipart "$IMAGE" restore
+same src:source src:target-multipart || fail "restore of a multipart backup differs from the source"
+
+log "encrypted backup made by the published image ($PUBLISHED_IMAGE)"
+docker pull -q "$PUBLISHED_IMAGE"
+run -e AGE_RECIPIENTS="$AGE_PUB" -e BACKUP_NAME=published "$PUBLISHED_IMAGE" backup
+run "${DECRYPT[@]}" -e BACKUP_NAME=published -e RESTORE_TARGET=src:target-published \
+  -e RESTORE_CONFIRM=src:target-published "$IMAGE" restore
+same src:source src:target-published || fail "restore of a backup made by the published image differs from the source"
+
+log "notifications: Slack and heartbeat on success and on failure"
+requests="$(base "${SRC_REMOTE[@]}" "${AWS_KEYS[@]}" "${BACKUP_ENV[@]}" -e BACKUP_NAME=notify -e NOTIFY_ON=always \
+  -e SLACK_WEBHOOK_URL=http://127.0.0.1:8080/slack -e HEARTBEAT_URL=http://127.0.0.1:8080/ok \
+  -e HEARTBEAT_FAIL_URL=http://127.0.0.1:8080/fail --entrypoint bash "$IMAGE" -c '
+  # Logs the request line and the body, answers 200
+  handle() {
+    local line length=0
+    read -r line && echo "$line" >>/tmp/requests
+    while read -r line && line="${line%$'"'\r'"'}" && [[ -n "$line" ]]; do
+      if [[ "${line,,}" == content-length:* ]]; then length="${line#*: }"; fi
+    done
+    head -c "$length" >>/tmp/requests
+    printf "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+  }
+  export -f handle
+  nc -lk -p 8080 -e bash -c handle &
+  sleep 1
+  bucket_backup_restore.sh backup
+  SOURCE=src:empty bucket_backup_restore.sh backup
+  cat /tmp/requests')"
+for expected in 'GET /ok ' 'GET /fail ' 'POST /slack ' ':white_check_mark: backup .* succeeded' ':x: backup .* FAILED'; do
+  grep -q "$expected" <<<"$requests" || fail "no notification matching '${expected}': $requests"
+done
 
 log "s3:// as the source"
 run -e SOURCE=s3://source -e BACKUP_NAME=s3source "$IMAGE" backup

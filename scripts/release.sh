@@ -5,6 +5,8 @@
 #
 # Usage: scripts/release.sh X.Y.Z
 #
+# Rebuilds that only bring security fixes are released by scripts/auto-patch-release.sh.
+#
 # Release steps:
 # 1. Run this script and describe the release in artifacthub.io/changes of helm/Chart.yaml.
 # 2. Merge the PR.
